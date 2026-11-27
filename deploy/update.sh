@@ -7,7 +7,7 @@
 # The git update itself is NOT done here.
 #
 # This does not touch the systemd units at all; they are symlinked by hand
-# into /etc/systemd/system, see the README. Also, the services are oneshot
+# into /etc/systemd/system, see the book (developer/repos/r2lab-nightly). Also, the services are oneshot
 # and run from timers, so they just pick up the new code next time.
 #
 # rhubarbe comes from /opt/rhubarbe (see pyproject.toml), which run-updates
