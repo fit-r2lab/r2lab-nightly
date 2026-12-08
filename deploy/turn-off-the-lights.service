@@ -7,4 +7,5 @@ Description=turn off the V0 testbed on a daily basis
 
 [Service]
 Type=oneshot
-ExecStart=/root/r2lab-nightly/.venv/bin/rhubarbe bye --nodes
+WorkingDirectory=/root/r2lab-nightly
+ExecStart=/root/.local/bin/uv run --frozen rhubarbe bye --nodes
