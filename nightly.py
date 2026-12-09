@@ -53,6 +53,7 @@ from rhubarbe.ssh import SshProxy as SshWaiter
 from rhubarbe.logger import monitor_logger
 
 from nightmail import complete_html, send_email
+from decisions import is_mass_failure
 
 
 # global - need to be configurable ?
@@ -132,6 +133,17 @@ def silent_sshnode(rhubarbe_node, verbose):
                        keys=cached_keys)
     ssh_node.formatter.verbose = verbose
     return ssh_node
+
+
+class ProcedureSuspect(Exception):
+    """
+    raised when so many nodes fail a stage at once that the procedure
+    itself is the prime suspect; nobody gets marked in that case
+    """
+    def __init__(self, stage, hostnames):
+        super().__init__(f"{len(hostnames)} nodes failed stage {stage}")
+        self.stage = stage
+        self.hostnames = hostnames
 
 
 class Nightly:                                         # pylint: disable=r0902
@@ -227,6 +239,23 @@ class Nightly:                                         # pylint: disable=r0902
             self.print(f"r2labapi update failed for node {node.id}: {exc}")
 
 
+    def report_failures(self, stage, candidates, total):
+        """
+        candidates is a list of (node, reason, message) for nodes that
+        failed this stage, among total nodes that went through it;
+        either blame the nodes individually, or - if there are far too many -
+        raise ProcedureSuspect without marking anybody in r2labapi
+        """
+        if is_mass_failure(len(candidates), total):
+            names = sorted(node.control_hostname() for node, _, _ in candidates)
+            self.print(f"SUSPECT PROCEDURE: {len(candidates)}/{total} nodes"
+                       f" failed stage {stage} - NOT marking any node:"
+                       f" {' '.join(names)}")
+            raise ProcedureSuspect(stage, names)
+        for node, reason, message in candidates:
+            self.mark_and_exclude(node, reason, message)
+
+
     def global_send_action(self, mode, delay=5.):
         self.verbose_msg(f"delay={delay}")
         # nodes that already failed in a previous round are left alone
@@ -277,8 +306,14 @@ class Nightly:                                         # pylint: disable=r0902
                              display=self.display)
         self.print(f"loading image {actual_image}"
                    f" (timeout = {self.load_timeout})")
-        loader.main(reset=True, timeout=self.load_timeout)
-        self.print("load done")
+        retcod = loader.main(reset=True, timeout=self.load_timeout)
+        if retcod == 0:
+            self.print("load done")
+        else:
+            # timeout, or at least one node failed - we cannot tell which
+            # here, so the nodes will be checked individually afterwards
+            self.print(f"load FAILED (retcod={retcod}) - timeout or at least"
+                       f" one node did not get the image")
 
 
     def global_wait_ssh(self):
@@ -297,14 +332,19 @@ class Nightly:                                         # pylint: disable=r0902
         if not scheduler.run():
             self.verbose and scheduler.debrief()        # pylint: disable=w0106
         # exclude nodes that have not behaved
+        # SshWaiter.wait_for retries forever and never raises, so a node
+        # that could not be reached shows up as a job that is not done
+        candidates = []
         for node, job in zip(self.nodes, jobs):
+            exc = job.raised_exception()
             self.verbose_msg(
                 f"node {node.id} wait_ssh_job -> done={job.is_done()}",
-                f"exc={job.raised_exception()}")
-
-            if exc := job.raised_exception():
-                message = f"OOPS {type(exc)} {exc}"
-                self.mark_and_exclude(node, Reason.WONT_SSH, message)
+                f"exc={exc}")
+            if exc or not job.is_done():
+                message = (f"OOPS {type(exc)} {exc}" if exc
+                           else "ssh not reachable before timeout")
+                candidates.append((node, Reason.WONT_SSH, message))
+        self.report_failures("wait_ssh", candidates, len(self.nodes))
 
 
     def global_check_image(self, _image, check_strings):
@@ -330,6 +370,7 @@ class Nightly:                                         # pylint: disable=r0902
         if not scheduler.run():
             self.verbose and scheduler.debrief()        # pylint: disable=w0106
         # exclude nodes that have not behaved
+        candidates = []
         for node, job in zip(self.nodes, jobs):
             if not job.is_done() or job.raised_exception():
                 self.verbose_msg(
@@ -337,14 +378,42 @@ class Nightly:                                         # pylint: disable=r0902
                 message = None
                 if exc := job.raised_exception():
                     message = f"OOPS {type(exc)} {exc}"
-                self.mark_and_exclude(node, Reason.CANT_CHECK_IMAGE, message)
+                candidates.append((node, Reason.CANT_CHECK_IMAGE, message))
                 continue
             if not job.result() == 0:
                 explanation = f"wrong image found on {node} - looking for {grep_pattern}"
                 self.verbose_msg(explanation)
-                self.mark_and_exclude(node, Reason.DID_NOT_LOAD, explanation)
+                candidates.append((node, Reason.DID_NOT_LOAD, explanation))
                 continue
             self.print(f"node {node} checked out OK" )
+        self.report_failures("check_image", candidates, len(self.nodes))
+
+
+    def abort_suspect(self, image, suspect):
+        """
+        too many nodes failed at once: send a mail that says so
+        (nobody has been marked), and turn everything off
+        """
+        subject = (f"R2lab nightly : PROCEDURE SUSPECT -"
+                   f" {len(suspect.hostnames)} nodes failed {suspect.stage}"
+                   f" on {image} - no node marked")
+        html = (f"<p>{suspect.stage} failed on {len(suspect.hostnames)}"
+                f" nodes while loading <b>{image}</b>: this is more likely a"
+                f" problem with the procedure (global timeout, a node that"
+                f" stalls the load, network...) than with the nodes, so"
+                f" <b>no node was marked unavailable</b>.</p>"
+                f"<p>nodes concerned: {' '.join(suspect.hostnames)}</p>"
+                f"<p>see the journal of r2lab-nightly.service</p>")
+        self.print("sending summary mail (procedure suspect)")
+        if self.dry_run:
+            send_email(EMAIL_FROM, ['thierry.parmentelat@inria.fr'], subject, html)
+        else:
+            send_email(EMAIL_FROM, EMAIL_TO, subject, html)
+        self.print("turning off")
+        self.all_off()
+        self.print("turned off - bye")
+        signal.alarm(0)
+        return False
 
 
     def current_owner(self):
@@ -438,13 +507,16 @@ class Nightly:                                         # pylint: disable=r0902
             if not self.speedy
             else IMAGES_TO_CHECK[:1])
 
-        for image, check_strings in images_expected:
-            if not self.dry_run:
-                self.global_load_image(image)
-            else:
-                print("nightly in dry_run mode won't load any image on node")
-            self.global_wait_ssh()
-            self.global_check_image(image, check_strings)
+        try:
+            for image, check_strings in images_expected:
+                if not self.dry_run:
+                    self.global_load_image(image)
+                else:
+                    print("nightly in dry_run mode won't load any image on node")
+                self.global_wait_ssh()
+                self.global_check_image(image, check_strings)
+        except ProcedureSuspect as suspect:
+            return self.abort_suspect(image, suspect)
 
         if not self.dry_run:
             self.print(f"keeping nodes up for {KEEP_RUNNING_DELAY}s "
